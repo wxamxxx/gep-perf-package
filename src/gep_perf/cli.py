@@ -67,7 +67,7 @@ def main(argv=None):
     prun.add_argument("--plotdir", default=None, help="Directory for plots (default: perf_plots).")
     prun.add_argument("--resdir", default=None, help="Directory for results (default: perf_results).")
     prun.add_argument("--prefix", default="", help="Prefix for output plot filenames.")
-    prun.add_argument("--corr-cache", default="", help="Directory for cached correction fits.")
+    prun.add_argument("--corr-cache", default="", help="Cache filename stem before _<collection>.pkl.")
     prun.add_argument("--only-plot", action="store_true", help="Skip results computation, just load and plot.")
     prun.add_argument("--debug", action="store_true", help="Enable verbose debugging / extra plots.")
     prun.add_argument(

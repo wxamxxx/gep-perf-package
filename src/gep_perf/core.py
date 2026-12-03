@@ -21,6 +21,9 @@ vector.register_awkward()
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Union
 
+from .celltower_fraction import CellTowerFraction, FRACTION_FIELD, FRACTION_BRANCHES
+from .jet_residual import JetResidual, NOMINAL_CELLTOWER, ResidualJESConfig
+
 DEFAULT_PLOTDIR = 'perf_plots'
 DEFAULT_RESDIR = 'perf_results'
 
@@ -143,6 +146,7 @@ class RunConfig:
     # Progress display: "chunks" (one bar per file), "files" (one bar per
     # sample counting files) or "auto" (files for Rucio datasets, else chunks).
     progress: str = "auto"
+    residual_jes: dict[str, ResidualJESConfig] = field(default_factory=dict)
         
     def __post_init__(self):
         if self.reco_labels is None:
@@ -182,6 +186,11 @@ class RunConfig:
             raise ValueError("correction_modes must contain at least one mode")
         # Preserve the requested order, while avoiding duplicate result production.
         self.correction_modes = list(dict.fromkeys(self.correction_modes))
+        if self.residual_jes:
+            if set(self.residual_jes) != {NOMINAL_CELLTOWER} or NOMINAL_CELLTOWER not in self.reco_prefixes:
+                raise ValueError(f"Residual JES requires the nominal collection {NOMINAL_CELLTOWER}")
+            if self.match_dict.get("met_mode") or self.do_rho_sub:
+                raise ValueError("Residual JES was fitted to nominal jets without rho subtraction")
 
 @dataclass
 class RunResult:
@@ -307,6 +316,7 @@ def match_flat(r_pt, r_eta, r_phi, r_counts, t_pt, t_eta, t_phi, t_counts,
     Returns a dict of flat float32 arrays plus ``counts`` per event. Per event the
     output rows are: one row per truth object (reco values NaN when unmatched),
     followed by up to ``k`` leading-pt unmatched reco objects (truth values NaN).
+    Set ``k=None`` to keep all unmatched reco objects for ranking after calibration.
     """
     nan32 = np.float32(np.nan)
     nev = r_counts.shape[0]
@@ -349,6 +359,15 @@ def match_flat(r_pt, r_eta, r_phi, r_counts, t_pt, t_eta, t_phi, t_counts,
     # global reco index matched to each truth (0 placeholder where unmatched)
     match_r = p_r[arg_pair] if n_pairs > 0 else np.zeros(n_t, dtype=np.int64)
 
+    if k is None:
+        # A trigger candidate must appear once even if the matching config
+        # allows two truth jets to select the same reco jet.
+        matched = np.flatnonzero(has_match)
+        order = np.lexsort((matched, min_dr2[matched], match_r[matched]))
+        matched = matched[order]
+        repeated = match_r[matched[1:]] == match_r[matched[:-1]]
+        has_match[matched[1:][repeated]] = False
+
     def gather(a, idx):
         return a[idx] if a.shape[0] > 0 else np.full(idx.shape[0], np.nan, dtype=np.float32)
 
@@ -370,11 +389,14 @@ def match_flat(r_pt, r_eta, r_phi, r_counts, t_pt, t_eta, t_phi, t_counts,
     u_ev = u_ev[order]
     u_all = np.bincount(u_ev, minlength=nev)
     rank = np.arange(keep_idx.shape[0], dtype=np.int64) - (np.cumsum(u_all) - u_all)[u_ev]
-    top = rank < k
-    u_idx = keep_idx[top]
-    u_ev = u_ev[top]
-    u_rank = rank[top]
-    u_counts = np.minimum(u_all, k).astype(np.int64)
+    if k is None:
+        u_idx, u_rank, u_counts = keep_idx, rank, u_all
+    else:
+        top = rank < k
+        u_idx = keep_idx[top]
+        u_ev = u_ev[top]
+        u_rank = rank[top]
+        u_counts = np.minimum(u_all, k).astype(np.int64)
 
     # ---- assemble output rows: truth rows first, then unmatched reco rows ----
     out_counts = t_counts + u_counts
@@ -409,7 +431,8 @@ def match_flat(r_pt, r_eta, r_phi, r_counts, t_pt, t_eta, t_phi, t_counts,
 def match_chunk_vectorized(chunk, reco_prefixes, reco_branches, truth_branches, dr_max,
                           reco_iso_dr=0.4, truth_iso_dr=0.4,
                           reco_pt_min=None, truth_pt_min=None, pt_min=None,
-                          extra_vars_by_prefix=None, reco_extra_branches=None):
+                          extra_vars_by_prefix=None, reco_extra_branches=None,
+                          full_candidate_prefixes=()):
     """
     Matching for an entire chunk of events.
     Non-greedy: each truth object matches to its closest reco object within dr_max.
@@ -430,6 +453,13 @@ def match_chunk_vectorized(chunk, reco_prefixes, reco_branches, truth_branches, 
 
     # Truth isolation
     t_isolated = compute_isolation_flat(t_eta, t_phi, t_counts, truth_iso_dr)
+    truth = (t_pt, t_eta, t_phi, t_counts, t_isolated)
+    if full_candidate_prefixes:
+        ft_pt, ft_eta, ft_phi, ft_counts = _apply_flat_mask(
+            np.abs(t_eta) < 4.9, t_counts, t_pt, t_eta, t_phi
+        )
+        fiducial_truth = (ft_pt, ft_eta, ft_phi, ft_counts,
+                          compute_isolation_flat(ft_eta, ft_phi, ft_counts, truth_iso_dr))
 
     if extra_vars_by_prefix is None:
         extra_vars_by_prefix = {}
@@ -453,8 +483,12 @@ def match_chunk_vectorized(chunk, reco_prefixes, reco_branches, truth_branches, 
             for extra_name in extra_names
         ]
 
-        # Apply pT cut
-        r_mask = r_pt > pt_min
+        full_candidates = reco_prefix in full_candidate_prefixes
+        if full_candidates:
+            # Match the candidate acceptance of the validated JES study.
+            r_mask = (r_pt >= pt_min) & (np.abs(r_eta) < 4.9)
+        else:
+            r_mask = r_pt > pt_min
         r_pt, r_eta, r_phi, *r_extra_list, r_counts = _apply_flat_mask(
             r_mask, r_counts, r_pt, r_eta, r_phi, *r_extra_list
         )
@@ -465,10 +499,12 @@ def match_chunk_vectorized(chunk, reco_prefixes, reco_branches, truth_branches, 
         if reco_pt_min is not None:
             r_isolated &= r_pt > reco_pt_min
 
+        match_pt, match_eta, match_phi, match_counts, match_isolated = fiducial_truth if full_candidates else truth
         results[reco_prefix] = match_flat(
             r_pt, r_eta, r_phi, r_counts,
-            t_pt, t_eta, t_phi, t_counts,
-            dr_max, r_isolated, t_isolated, pt_min,
+            match_pt, match_eta, match_phi, match_counts,
+            dr_max, r_isolated, match_isolated, -np.inf if full_candidates else pt_min,
+            k=None if full_candidates else 4,
             extra_vars=dict(zip(extra_names, r_extra_list)),
         )
 
@@ -525,6 +561,8 @@ def match_reco_truth(
     file_timeout=None,
     skip_unreadable_files=False,
     progress="auto",
+    full_candidate_prefixes=(),
+    celltower_fraction=None,
 ):
 
     if weights is None:
@@ -541,6 +579,8 @@ def match_reco_truth(
         )
 
     extra_vars_by_prefix = _normalize_extra_vars(reco_prefixes, extra_vars)
+    if celltower_fraction is not None and "f_em" not in extra_vars_by_prefix[NOMINAL_CELLTOWER]:
+        extra_vars_by_prefix[NOMINAL_CELLTOWER].append("f_em")
     reco_sources = reco_sources or {}
     extra_var_branches = extra_var_branches or {}
     special_met_prefixes = set(met_special_prefixes or [])
@@ -597,6 +637,9 @@ def match_reco_truth(
 
         extra_branch_map = {}
         for extra_var in extra_vars_by_prefix[reco_prefix]:
+            if celltower_fraction is not None and reco_prefix == NOMINAL_CELLTOWER and extra_var == "f_em":
+                extra_branch_map[extra_var] = FRACTION_FIELD
+                continue
             source_extra_var = extra_var_branches.get(reco_prefix, {}).get(extra_var, extra_var)
             extra_branch = f"{source_prefix}_{source_extra_var}"
             if extra_branch not in available_branches and mapped_source_prefix != source_prefix:
@@ -629,9 +672,20 @@ def match_reco_truth(
                     reco_metphi_mode[reco_prefix] = True
 
     branches = truth_branches + ["weight", "gFEX_rho"]
+    if celltower_fraction is not None:
+        if reco_branches[NOMINAL_CELLTOWER][:2] != [
+            f"{NOMINAL_CELLTOWER}_pt", f"{NOMINAL_CELLTOWER}_eta",
+        ]:
+            raise ValueError("CellTower fraction needs the nominal jet pt and eta branches")
+        missing = set(FRACTION_BRANCHES) - available_branches
+        if missing:
+            raise ValueError(f"Missing CellTower fraction branches in {first_url}: {', '.join(sorted(missing))}")
+        branches.extend(FRACTION_BRANCHES)
+        step_size = min(step_size, 128)
     for reco_prefix in reco_prefixes:
         branches.extend(reco_branches[reco_prefix])
-        branches.extend(reco_extra_branches[reco_prefix].values())
+        branches.extend(branch for branch in reco_extra_branches[reco_prefix].values()
+                        if branch != FRACTION_FIELD)
     branches = list(dict.fromkeys(branches))
 
     # Accumulators: per reco prefix, lists of flat numpy arrays (one per chunk) + per-event counts
@@ -733,6 +787,15 @@ def match_reco_truth(
                         out[f"reco_{extra_name}"] = np.asarray(ak.to_numpy(chunk[extra_branch]), dtype=np.float32)
                     results[reco_prefix] = out
             else:
+                if celltower_fraction is not None:
+                    try:
+                        fractions = celltower_fraction(chunk)
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(
+                            f"CellTower fraction failed in {filename} "
+                            f"entries {event_offset}:{event_offset + n_events_chunk}: {exc}"
+                        ) from exc
+                    chunk = ak.with_field(chunk, fractions, FRACTION_FIELD)
                 results = match_chunk_vectorized(
                     chunk,
                     reco_prefixes,
@@ -746,6 +809,7 @@ def match_reco_truth(
                     pt_min,
                     extra_vars_by_prefix,
                     reco_extra_branches,
+                    full_candidate_prefixes=full_candidate_prefixes,
                 )
 
             for reco_prefix in reco_prefixes:
@@ -1962,6 +2026,17 @@ def _debug_multiplicity_plots(config, sig_pairs, bkg_pairs, prefix, tag):
 
 
 def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
+    residuals = {}
+    fraction_source = None
+    if config.residual_jes:
+        if not corr_cache:
+            raise ValueError("Residual JES requires the original JES cache via --corr-cache")
+        for reco_prefix, spec in config.residual_jes.items():
+            residual = JetResidual(spec, f"{corr_cache}_{reco_prefix}.pkl")
+            residuals[reco_prefix] = residual
+            if spec.mode == "fraction":
+                fraction_source = CellTowerFraction(spec.geometry, residual.pt_edges[0])
+
     sig_pairs = match_reco_truth(
         files=config.signal_files,
         weights=[1.]*len(config.signal_files),
@@ -1981,6 +2056,8 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
         file_timeout=config.file_timeout,
         skip_unreadable_files=config.skip_unreadable_files,
         progress=config.progress,
+        full_candidate_prefixes=residuals,
+        celltower_fraction=fraction_source,
         **config.match_dict
     )
 
@@ -2003,6 +2080,8 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
         file_timeout=config.file_timeout,
         skip_unreadable_files=config.skip_unreadable_files,
         progress=config.progress,
+        full_candidate_prefixes=residuals,
+        celltower_fraction=fraction_source,
         **config.match_dict
     )
 
@@ -2051,8 +2130,12 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
             if config.do_rho_sub:
                 rhosub(bp)
                 rhosub(sp)
-            corrector(bp)
-            corrector(sp)
+            if reco_prefix in residuals:
+                residuals[reco_prefix].apply(bp, corrector)
+                residuals[reco_prefix].apply(sp, corrector)
+            else:
+                corrector(bp)
+                corrector(sp)
 
         else:
             # ---- COMPUTE Corrections ----

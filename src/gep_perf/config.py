@@ -9,6 +9,7 @@ import numpy as np
 import yaml
 
 from .rucio_files import expand_rucio_samples
+from .jet_residual import ResidualJESConfig
 from .core import (
     RunConfig,
     null_selector,
@@ -329,12 +330,22 @@ def filter_run_config_collections(
             prefix: cfg.extra_var_branches.get(prefix, {}) for prefix in kept_prefixes
         },
         spline_lambdas={prefix: cfg.spline_lambdas.get(prefix, 1e-5) for prefix in kept_prefixes},
+        residual_jes={p: cfg.residual_jes[p] for p in kept_prefixes if p in cfg.residual_jes},
     )
 
 
 def load_run_config(path: str | Path) -> RunConfig:
     path = Path(path)
     data: Dict[str, Any] = yaml.safe_load(path.read_text())
+
+    residual_jes = {}
+    for reco_prefix, spec in (data.get("residual_jes") or {}).items():
+        spec = dict(spec)
+        for key in ("coefficients", "geometry"):
+            if key in spec and spec[key] is not None:
+                spec[key] = (path.parent / Path(spec[key]).expanduser()).resolve()
+        residual_jes[reco_prefix] = ResidualJESConfig(**spec)
+    data["residual_jes"] = residual_jes
 
     selectors = data.pop("selectors", None)
     sels, sel_labels = _parse_selectors(selectors)

@@ -200,6 +200,43 @@ retain the existing filename; uncorrected files add `_uncorrected` before the
 `.npz` extension, so both sets can be produced without overwriting each other.
 The correction mode is also stored in each result file as `correction_mode`.
 
+### Nominal CellTower residual JES
+
+The nominal `AntiKt4GEPCellsTowerAlgJets` collection can use a frozen residual
+calibration on top of the original JES. Enable it in a jet run with
+`do_rho_sub: false`:
+
+```yaml
+residual_jes:
+  AntiKt4GEPCellsTowerAlgJets:
+    mode: fraction
+    coefficients: calibration/result/metrics.json
+    geometry: geometry/CaloCells.root
+```
+
+The paths are relative to the YAML file. Use the fit's `metrics.json` and the
+geometry containing `caloCellsMap`. Pass the original cache **stem** (including
+the directory, without the collection suffix) to `--corr-cache`:
+
+```bash
+gep-perf run config.yaml --corr-cache /path/to/Jet_corrs --resdir results/fraction --plotdir plots/fraction
+```
+
+The package checks the cache against the hash saved with the fit. For
+`mode: fraction` it reconstructs the signed jet EM fraction from the persisted
+tower constituent and cell links. In a fitted raw-`pT` and signed reco-`eta`
+bin it multiplies the original JES result by `b + (a - b) * f_EM`, clipping
+`f_EM` to the fit range. A jet without a usable fraction gets the constant
+residual from that bin. Jets outside the calibration grid keep the original
+JES.
+
+Use `mode: pt_eta` for the constant residual and `mode: published` for the
+original JES alone. Both modes only need the coefficients file. To apply a
+fraction slope directly on the original JES, use `mode: fraction` with the fit
+whose intercept was fixed at 1. Each mode uses the full nominal jet candidate
+list at `pT >= pt_min` and `|eta| < 4.9` and ranks the jets after calibration.
+Use distinct result and plot directories for the different modes.
+
 ### Supported selector names
 
 For MET studies, enable `match_dict.met_mode: true`. In this mode the code builds truth MET from vector truth neutrinos (`truth_neu_pt/eta/phi`) and treats each reco MET collection as a single object per event (using `<prefix>_et`, `<prefix>_ex`, and `<prefix>_ey`). See `configs/met_example.yaml` for a complete example with both fixed-rate and fixed-threshold trigger definitions.
