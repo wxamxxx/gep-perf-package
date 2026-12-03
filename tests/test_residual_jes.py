@@ -8,10 +8,42 @@ import awkward as ak
 import numpy as np
 
 from gep_perf.core import match_chunk_vectorized
-from gep_perf.jet_residual import JetResidual, ResidualJESConfig
+from gep_perf.jet_residual import JetResidual, ResidualJESConfig, fit_residual
 
 
 class ResidualJESTest(unittest.TestCase):
+    def test_fit_recovers_fraction_slope_and_counts_distinct_events(self):
+        frac = np.linspace(.2, .8, 120)
+        target = .95 + .4 * frac
+        pairs = ak.Array({
+            'reco_pt': [[27.]] * 120 + [[35.] * 120],
+            'reco_eta': [[.2]] * 120 + [[.2] * 120],
+            'truth_pt': (2. * 27. * target * np.cosh(.2) / np.cosh(.3))[:, None].tolist() + [[53.] * 120],
+            'truth_eta': [[.3]] * 120 + [[.2] * 120],
+            'reco_f_em': frac[:, None].tolist() + [frac.tolist()],
+        })
+
+        def baseline(data):
+            data['reco_pt'] = 2. * data['reco_pt']
+
+        baseline.eta_bins = np.array([-1., 1.])
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            cache = folder / 'base.pkl'
+            cache.write_bytes(b'baseline')
+            fit = fit_residual(pairs, baseline, 'fraction', cache)
+            row = next(row for row in fit['fit'] if row['raw_pt_lo'] == 25.)
+            self.assertTrue(row['active'])
+            self.assertEqual(row['train_events'], 120)
+            self.assertAlmostEqual(row['constant'], 1.15)
+            self.assertAlmostEqual(row['a'], 1.35, places=5)
+            self.assertAlmostEqual(row['b'], .95, places=5)
+            sparse = next(row for row in fit['fit'] if row['raw_pt_lo'] == 30.)
+            self.assertEqual((sparse['train_events'], sparse['train_jets']), (1, 120))
+            self.assertFalse(sparse['active'])
+            self.assertEqual(sparse['constant'], 1.)
+            np.testing.assert_array_equal(pairs['reco_pt'][:120], np.full((120, 1), 27.))
+
     def test_original_scale_and_residual_modes(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)

@@ -200,42 +200,65 @@ retain the existing filename; uncorrected files add `_uncorrected` before the
 `.npz` extension, so both sets can be produced without overwriting each other.
 The correction mode is also stored in each result file as `correction_mode`.
 
-### Nominal CellTower residual JES
+### Nominal CellTower JES in `published` mode
 
-The nominal `AntiKt4GEPCellsTowerAlgJets` collection can use a frozen residual
-calibration on top of the original JES. Enable it in a jet run with
-`do_rho_sub: false`:
+Use `mode: published` to apply a fixed baseline JES spline to the full nominal
+CellTower jet candidate list. Add these settings to your jet YAML and include
+`AntiKt4GEPCellsTowerAlgJets` in `reco_prefixes`. Use `do_rho_sub: false` for the
+nominal jet calibration and select `corrected` to save the JES-calibrated result.
 
 ```yaml
+do_rho_sub: false
+correction_modes: [corrected]
 residual_jes:
   AntiKt4GEPCellsTowerAlgJets:
-    mode: fraction
-    coefficients: calibration/result/metrics.json
-    geometry: geometry/CaloCells.root
+    mode: published
 ```
 
-The paths are relative to the YAML file. Use the fit's `metrics.json` and the
-geometry containing `caloCellsMap`. Pass the original cache **stem** (including
-the directory, without the collection suffix) to `--corr-cache`:
+The YAML and the configured signal and background ntuples are sufficient for a
+first run. The published mode needs only the `mode` field in the collection
+block.
 
 ```bash
-gep-perf run config.yaml --corr-cache /path/to/Jet_corrs --resdir results/fraction --plotdir plots/fraction
+gep-perf run config.yaml --resdir results/published --plotdir plots/published
 ```
 
-The package checks the cache against the hash saved with the fit. For
-`mode: fraction` it reconstructs the signed jet EM fraction from the persisted
-tower constituent and cell links. In a fitted raw-`pT` and signed reco-`eta`
-bin it multiplies the original JES result by `b + (a - b) * f_EM`, clipping
-`f_EM` to the fit range. A jet without a usable fraction gets the constant
-residual from that bin. Jets outside the calibration grid keep the original
-JES.
+This command fits the baseline JES spline once on the configured background
+truth matches. It holds the fitted coefficients fixed when applying the spline
+to both samples and saves the corrected performance `.npz` files under
+`--resdir`. The run logs the location of the fitted JES `.pkl` files in a new
+subdirectory of `--resdir/calibration`. The background performance from this run
+uses the sample that supplied the fit.
 
-Use `mode: pt_eta` for the constant residual and `mode: published` for the
-original JES alone. Both modes only need the coefficients file. To apply a
-fraction slope directly on the original JES, use `mode: fraction` with the fit
-whose intercept was fixed at 1. Each mode uses the full nominal jet candidate
-list at `pT >= pt_min` and `|eta| < 4.9` and ranks the jets after calibration.
-Use distinct result and plot directories for the different modes.
+To apply an existing JES fit or evaluate the saved fit on a separate sample,
+pass its cache stem to `--corr-cache`. For a file named
+`Jet_corrs_AntiKt4GEPCellsTowerAlgJets.pkl`, use the path ending in `Jet_corrs`.
+If the YAML includes several collections, each one needs a `.pkl` with that
+stem.
+
+```bash
+gep-perf run config.yaml --corr-cache results/published/calibration/jes-EXAMPLE/Jet_corrs --resdir results/published-reuse
+```
+
+The historical matching path kept all matched reco jets and up to four
+unmatched reco jets ranked by raw `pT` before applying JES. With `mode: published`,
+the run keeps the full nominal jet candidate list at `pT >= pt_min` and
+`|eta| < 4.9`. It applies the calibration, reranks the jets by
+calibrated `pT`, and then selects Jet1–4. A jet ranked fifth in raw `pT` can
+therefore enter the leading four after calibration.
+
+#### Residual JES modes
+
+- `pt_eta` multiplies the baseline JES result by a constant fitted in each bin
+  of raw jet `pT` and signed reco `eta`.
+- `fraction` fits a scale of `b + (a - b) * f_EM` in the same bins, where `f_EM`
+  is the signed jet EM fraction reconstructed from its saved CellTower links. Set `geometry`
+  to the ROOT file containing `caloCellsMap`. Jets with an unavailable fraction
+  use the bin's constant residual.
+
+Both modes can fit the residual in the same run using the configured background
+truth matches. To reuse a frozen fit, set `coefficients` to its JSON file and
+pass the matching baseline JES cache stem with `--corr-cache`.
 
 ### Supported selector names
 

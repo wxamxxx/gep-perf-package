@@ -5,7 +5,10 @@ import vector
 from tqdm import tqdm
 import math
 import gc
+import json
 import os
+from pathlib import Path
+from tempfile import mkdtemp
 import matplotlib
 
 # Plots are only ever saved to files, so use the non-interactive Agg backend.
@@ -22,7 +25,9 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Union
 
 from .celltower_fraction import CellTowerFraction, FRACTION_FIELD, FRACTION_BRANCHES
-from .jet_residual import JetResidual, NOMINAL_CELLTOWER, ResidualJESConfig
+from .jet_residual import (
+    JetResidual, MIN_RESIDUAL_EVENTS, NOMINAL_CELLTOWER, RESIDUAL_PT_EDGES, ResidualJESConfig, fit_residual,
+)
 
 DEFAULT_PLOTDIR = 'perf_plots'
 DEFAULT_RESDIR = 'perf_results'
@@ -2028,14 +2033,15 @@ def _debug_multiplicity_plots(config, sig_pairs, bkg_pairs, prefix, tag):
 def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
     residuals = {}
     fraction_source = None
-    if config.residual_jes:
-        if not corr_cache:
-            raise ValueError("Residual JES requires the original JES cache via --corr-cache")
-        for reco_prefix, spec in config.residual_jes.items():
+    for reco_prefix, spec in config.residual_jes.items():
+        if spec.coefficients is not None:
+            if not corr_cache:
+                raise ValueError("Frozen residual JES coefficients require their matching --corr-cache")
             residual = JetResidual(spec, f"{corr_cache}_{reco_prefix}.pkl")
             residuals[reco_prefix] = residual
-            if spec.mode == "fraction":
-                fraction_source = CellTowerFraction(spec.geometry, residual.pt_edges[0])
+        if spec.mode == "fraction":
+            pt_min = residuals[reco_prefix].pt_edges[0] if reco_prefix in residuals else RESIDUAL_PT_EDGES[0]
+            fraction_source = CellTowerFraction(spec.geometry, pt_min)
 
     sig_pairs = match_reco_truth(
         files=config.signal_files,
@@ -2056,7 +2062,7 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
         file_timeout=config.file_timeout,
         skip_unreadable_files=config.skip_unreadable_files,
         progress=config.progress,
-        full_candidate_prefixes=residuals,
+        full_candidate_prefixes=config.residual_jes,
         celltower_fraction=fraction_source,
         **config.match_dict
     )
@@ -2080,7 +2086,7 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
         file_timeout=config.file_timeout,
         skip_unreadable_files=config.skip_unreadable_files,
         progress=config.progress,
-        full_candidate_prefixes=residuals,
+        full_candidate_prefixes=config.residual_jes,
         celltower_fraction=fraction_source,
         **config.match_dict
     )
@@ -2099,7 +2105,18 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
             _debug_kinematic_plots(config, sig_pairs, bkg_pairs, nobj, prefix, "_nocorr")
         _debug_multiplicity_plots(config, sig_pairs, bkg_pairs, prefix, "_nocorr")
 
+    # Keep all newly fitted collection caches under one stem for --corr-cache reuse.
+    calibration_dir = None
+    if config.residual_jes and (not corr_cache or any(
+        spec.coefficients is None and spec.mode != "published" for spec in config.residual_jes.values()
+    )):
+        calibration_root = Path(resdir) / "calibration"
+        calibration_root.mkdir(parents=True, exist_ok=True)
+        calibration_dir = Path(mkdtemp(prefix="jes-", dir=calibration_root))
+
     for reco_prefix, reco_label in zip(config.reco_prefixes, config.reco_labels):
+        spec = config.residual_jes.get(reco_prefix)
+        fit_new_residual = spec is not None and spec.coefficients is None and spec.mode != "published"
         sp_uncorrected = sig_pairs[reco_prefix]
         bp_uncorrected = bkg_pairs[reco_prefix]
         # Correctors replace the reco_pt field in place. Copies keep the raw
@@ -2117,30 +2134,15 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
         )
 
         # handle corrections (compute or load)
-        corr_filename = corr_cache
-        if corr_filename == "":
-            # Default filename if computing
-            corr_filename = f"{prefix}{config.name}_corrs_{reco_prefix}.pkl"
-
-        if corr_cache != "":
-            # ----  Corrections ----
-            print(f"Loading corrections from {corr_filename}_{reco_prefix}")
-            rhosub,corrector = load_corrs(f"{corr_filename}_{reco_prefix}.pkl")[reco_prefix]
+        if corr_cache:
+            corr_path = f"{corr_cache}_{reco_prefix}.pkl"
+            print(f"Loading corrections from {corr_path}")
+            rhosub, corrector = load_corrs(corr_path)[reco_prefix]
 
             if config.do_rho_sub:
                 rhosub(bp)
                 rhosub(sp)
-            if reco_prefix in residuals:
-                residuals[reco_prefix].apply(bp, corrector)
-                residuals[reco_prefix].apply(sp, corrector)
-            else:
-                corrector(bp)
-                corrector(sp)
-
         else:
-            # ---- COMPUTE Corrections ----
-            corrs = {}
-
             print(f"Starting {reco_prefix}...")
             # compute area subtraction (if requested)
             if config.do_rho_sub:
@@ -2174,14 +2176,27 @@ def process_run(config: RunConfig, debug=True, prefix="", corr_cache=""):
                 spline_lambda=config.spline_lambdas.get(reco_prefix, 1e-5),
             )
 
-            #apply corrections
+            corr_path = f"{prefix}{config.name}_corrs_{reco_prefix}.pkl"
+            if calibration_dir is not None:
+                corr_path = calibration_dir / Path(corr_path).name
+            print(f"Saving corrections to {corr_path}")
+            save_corrs({reco_prefix: (rhosub, corrector)}, corr_path)
+
+        if fit_new_residual:
+            coefficients = calibration_dir / f"{reco_prefix}_{spec.mode}.json"
+            fit = fit_residual(bp, corrector, spec.mode, corr_path)
+            coefficients.write_text(json.dumps(fit, indent=2, allow_nan=False) + "\n")
+            residuals[reco_prefix] = JetResidual(replace(spec, coefficients=coefficients), corr_path)
+            supported = sum(row['train_events'] >= MIN_RESIDUAL_EVENTS for row in fit['fit'])
+            active = sum(row['active'] for row in fit['fit'])
+            print(f"Saved residual JES to {coefficients} ({supported} supported bins, {active} with fraction slopes)")
+
+        if reco_prefix in residuals:
+            residuals[reco_prefix].apply(bp, corrector)
+            residuals[reco_prefix].apply(sp, corrector)
+        else:
             corrector(bp)
             corrector(sp)
-
-            corrs[reco_prefix] = (rhosub,corrector)
-            # Save once
-            print(f"Saving corrections to {corr_filename}")
-            save_corrs(corrs, corr_filename)
 
         # recompute response corrections
         response_corr, resol_corr, _ = compute_response(
